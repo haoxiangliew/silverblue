@@ -19,11 +19,11 @@ for subject in "$@"; do
     -H "Accept: application/vnd.oci.image.manifest.v1+json" \
     -H "Accept: application/vnd.docker.distribution.manifest.v2+json" \
     "https://ghcr.io/v2/${repository}/manifests/sha256-${subject#sha256:}.sig")"
-  if [[ "${status}" == 404 ]]; then
+  if [[ ${status} == 404 ]]; then
     echo "${IMAGE}@${subject} has no signature" >&2
     exit 3
   fi
-  if [[ "${status}" != 200 ]]; then
+  if [[ ${status} != 200 ]]; then
     echo "Fetching the signature of ${IMAGE}@${subject} returned HTTP ${status}" >&2
     exit 1
   fi
@@ -34,14 +34,14 @@ for subject in "$@"; do
     ))
   ' "${signature_file}")"
   rm -f "${signature_file}"
-  payload_digest="$(jq -er .digest <<< "${layer}")"
+  payload_digest="$(jq -er .digest <<<"${layer}")"
   payload="$(curl -fsSL -H "Authorization: Bearer ${token}" \
     "https://ghcr.io/v2/${repository}/blobs/${payload_digest}")"
   jq -e --arg image "${IMAGE}" --arg subject "${subject}" '
     .critical.identity["docker-reference"] == $image and
     .critical.image["docker-manifest-digest"] == $subject and
     .critical.type == "cosign container image signature"
-  ' <<< "${payload}" > /dev/null
+  ' <<<"${payload}" >/dev/null
   # Copy only these fields. A cert from the registry would replace cosign.pub.
   bundle_file="${RUNNER_TEMP}/cosign-bundle-${subject#sha256:}.json"
   jq -e '{
@@ -50,10 +50,10 @@ for subject in "$@"; do
       SignedEntryTimestamp,
       Payload: (.Payload | {body, integratedTime, logIndex, logID})
     })
-  }' <<< "${layer}" > "${bundle_file}"
+  }' <<<"${layer}" >"${bundle_file}"
   printf '%s' "${payload}" | cosign verify-blob \
     --bundle "${bundle_file}" \
     --key cosign.pub \
-    - > /dev/null
+    - >/dev/null
   rm -f "${bundle_file}"
 done
