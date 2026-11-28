@@ -72,7 +72,7 @@ jobs:
     needs:
       - resolve_amd64
       - resolve_arm64
-    runs-on: ${{ matrix.runner }}
+    runs-on: namespace-profile-silverblue-amd64
     permissions:
       attestations: write
       contents: read
@@ -83,13 +83,11 @@ jobs:
       matrix:
         include:
           - variant: standard
-            runner: namespace-profile-silverblue-arm64
             image_suffix: ""
             target: silverblue
             platforms: linux/amd64,linux/arm64
             description: Fedora Silverblue 45 with Nix, Homebrew, and multimedia support
           - variant: nvidia
-            runner: namespace-profile-silverblue-amd64
             image_suffix: -nvidia
             target: nvidia
             platforms: linux/amd64
