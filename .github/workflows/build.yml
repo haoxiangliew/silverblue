@@ -14,7 +14,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  FEDORA_VERSION: "44"
+  FEDORA_VERSION: "45"
 
 jobs:
   keepalive:
@@ -87,13 +87,13 @@ jobs:
             image_suffix: ""
             target: silverblue
             platforms: linux/amd64,linux/arm64
-            description: Fedora Silverblue 44 with Nix, Homebrew, and multimedia support
+            description: Fedora Silverblue 45 with Nix, Homebrew, and multimedia support
           - variant: nvidia
             runner: namespace-profile-silverblue-amd64
             image_suffix: -nvidia
             target: nvidia
             platforms: linux/amd64
-            description: Fedora Silverblue 44 with proprietary NVIDIA LTS drivers, Nix, Homebrew, and multimedia support
+            description: Fedora Silverblue 45 with proprietary NVIDIA LTS drivers, Nix, Homebrew, and multimedia support
     env:
       IMAGE: ghcr.io/${{ github.repository }}${{ matrix.image_suffix }}
       PLATFORMS: ${{ matrix.platforms }}
