@@ -97,6 +97,7 @@ jobs:
     env:
       IMAGE: ghcr.io/${{ github.repository }}${{ matrix.image_suffix }}
       PLATFORMS: ${{ matrix.platforms }}
+      PUBLISH: ${{ github.event_name != 'pull_request' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
       VARIANT: ${{ matrix.variant }}
 
     steps:
@@ -134,7 +135,7 @@ jobs:
           } >> "${GITHUB_STEP_SUMMARY}"
 
       - name: Log in to GHCR
-        if: github.event_name != 'pull_request' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+        if: env.PUBLISH == 'true'
         uses: docker/login-action@v4
         with:
           registry: ghcr.io
@@ -150,18 +151,18 @@ jobs:
           target: ${{ matrix.target }}
           platforms: ${{ matrix.platforms }}
           pull: true
-          push: ${{ github.event_name != 'pull_request' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
+          push: ${{ env.PUBLISH == 'true' }}
           provenance: mode=max
-          sbom: true
+          # BuildKit rejects SBOMs over 80 MiB. The Publish SBOMs step attaches them instead.
+          sbom: false
           build-args: |
             FEDORA_VERSION=${{ env.FEDORA_VERSION }}
             FEDORA_IMAGE_DIGEST=${{ needs.resolve_amd64.outputs.fedora_digest }}
             BREW_IMAGE_DIGEST=${{ needs.resolve_amd64.outputs.brew_digest }}
             NVIDIA_AKMODS_DIGEST=${{ steps.nvidia.outputs.digest }}
             PACKAGE_FINGERPRINT=${{ needs.resolve_amd64.outputs.transaction_fingerprint }}-${{ needs.resolve_arm64.outputs.transaction_fingerprint }}
+          # The Move channel tags step adds the other tags after the signatures verify.
           tags: |
-            ${{ env.IMAGE }}:latest
-            ${{ env.IMAGE }}:${{ env.FEDORA_VERSION }}
             ${{ env.IMAGE }}:${{ env.FEDORA_VERSION }}-${{ github.run_id }}
           # Source revisions live in provenance; volatile labels would create metadata-only upgrades.
           labels: |
@@ -173,7 +174,7 @@ jobs:
 
       - name: Attest published image
         id: attest
-        if: github.event_name != 'pull_request' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+        if: env.PUBLISH == 'true'
         uses: actions/attest@v4
         with:
           subject-name: ${{ env.IMAGE }}
@@ -181,69 +182,78 @@ jobs:
           push-to-registry: true
           create-storage-record: false
 
+      - name: Resolve published platforms
+        id: platforms
+        if: env.PUBLISH == 'true'
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          index="$(docker buildx imagetools inspect --raw "${IMAGE}@${DIGEST}")"
+          platforms="$(jq -ce '[.manifests[] | select(.platform.os == "linux")
+            | {digest, arch: .platform.architecture}] | select(length > 0)' <<< "${index}")"
+          echo "platforms=${platforms}" >> "${GITHUB_OUTPUT}"
+
+      - name: Install Syft
+        if: env.PUBLISH == 'true'
+        id: syft
+        uses: anchore/sbom-action/download-syft@v0
+        with:
+          syft-version: v1.57.2
+
+      - name: Install ORAS
+        if: env.PUBLISH == 'true'
+        uses: oras-project/setup-oras@v2
+        with:
+          version: 1.4.0
+
+      - name: Publish SBOMs
+        id: sbom
+        if: env.PUBLISH == 'true'
+        env:
+          PLATFORM_MANIFESTS: ${{ steps.platforms.outputs.platforms }}
+          SYFT: ${{ steps.syft.outputs.cmd }}
+        run: bash .github/scripts/publish-sboms.sh
+
       - name: Sign published image
-        if: github.event_name != 'pull_request' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+        if: env.PUBLISH == 'true'
         env:
           COSIGN_PASSWORD: ${{ secrets.COSIGN_PASSWORD }}
           COSIGN_PRIVATE_KEY: ${{ secrets.COSIGN_PRIVATE_KEY }}
           DIGEST: ${{ steps.build.outputs.digest }}
+          SBOM_REFS: ${{ steps.sbom.outputs.sign_refs }}
         run: |
+          read -ra sbom_refs <<< "${SBOM_REFS}"
           # containers/image sigstoreSigned verification still discovers tag-based attachments.
           cosign sign --yes --recursive \
             --new-bundle-format=false \
             --registry-referrers-mode legacy \
             --key env://COSIGN_PRIVATE_KEY \
-            "${IMAGE}@${DIGEST}"
+            "${IMAGE}@${DIGEST}" "${sbom_refs[@]}"
 
       - name: Verify published image signature
-        if: github.event_name != 'pull_request' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+        if: env.PUBLISH == 'true'
         env:
           DIGEST: ${{ steps.build.outputs.digest }}
+          PLATFORM_MANIFESTS: ${{ steps.platforms.outputs.platforms }}
+          SBOMS: ${{ steps.sbom.outputs.sboms }}
         run: |
-          repository="${IMAGE#ghcr.io/}"
-          token="$(curl -fsSL \
-            "https://ghcr.io/token?scope=repository:${repository}:pull" | jq -r .token)"
-          index="$(docker buildx imagetools inspect --raw "${IMAGE}@${DIGEST}")"
-          mapfile -t subjects < <(
-            jq -r '.manifests[] | select(.platform.os == "linux") | .digest' <<< "${index}"
-          )
-          subjects+=("${DIGEST}")
-          for subject in "${subjects[@]}"; do
-            signature="$(docker buildx imagetools inspect --raw \
-              "${IMAGE}:sha256-${subject#sha256:}.sig")"
-            layer="$(jq -ce '
-              first(.layers[] | select(
-                .mediaType == "application/vnd.dev.cosign.simplesigning.v1+json" and
-                ((.annotations["dev.cosignproject.cosign/signature"] // "") | length > 0)
-              ))
-            ' <<< "${signature}")"
-            payload_digest="$(jq -r .digest <<< "${layer}")"
-            encoded_signature="$(
-              jq -r '.annotations["dev.cosignproject.cosign/signature"]' <<< "${layer}"
-            )"
-            bundle="$(jq -er '.annotations["dev.sigstore.cosign/bundle"]' <<< "${layer}")"
-            payload="$(curl -fsSL -H "Authorization: Bearer ${token}" \
-              "https://ghcr.io/v2/${repository}/blobs/${payload_digest}")"
-            jq -e --arg image "${IMAGE}" --arg subject "${subject}" '
-              .critical.identity["docker-reference"] == $image and
-              .critical.image["docker-manifest-digest"] == $subject and
-              .critical.type == "cosign container image signature"
-            ' <<< "${payload}" > /dev/null
-            bundle_file="${RUNNER_TEMP}/cosign-bundle-${subject#sha256:}.json"
-            printf '%s' "${bundle}" > "${bundle_file}"
-            printf '%s' "${payload}" | cosign verify-blob \
-              --bundle "${bundle_file}" \
-              --key cosign.pub \
-              --signature "${encoded_signature}" \
-              - > /dev/null
-            rm -f "${bundle_file}"
-          done
+          digests="$(jq -rn --argjson platforms "${PLATFORM_MANIFESTS}" --argjson sboms "${SBOMS}" \
+            '[($platforms + $sboms)[].digest] | join(" ")')"
+          read -ra subjects <<< "${digests}"
+          bash .github/scripts/verify-signatures.sh "${DIGEST}" "${subjects[@]}"
+
+      - name: Move channel tags
+        if: env.PUBLISH == 'true'
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: oras tag "${IMAGE}@${DIGEST}" latest "${FEDORA_VERSION}"
 
       - name: Record published image
-        if: github.event_name != 'pull_request' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+        if: env.PUBLISH == 'true'
         env:
           ATTESTATION_URL: ${{ steps.attest.outputs.attestation-url }}
           DIGEST: ${{ steps.build.outputs.digest }}
+          SBOMS: ${{ steps.sbom.outputs.sboms }}
         run: |
           {
             echo "### Published ${VARIANT} image"
@@ -253,4 +263,5 @@ jobs:
             echo "- Build: \`${IMAGE}:${FEDORA_VERSION}-${GITHUB_RUN_ID}\`"
             echo "- Digest: \`${DIGEST}\`"
             echo "- Attestation: ${ATTESTATION_URL}"
+            jq -r '.[] | "- SBOM (\(.arch)): `\(.digest)`"' <<< "${SBOMS}"
           } >> "${GITHUB_STEP_SUMMARY}"
